@@ -151,6 +151,12 @@
   .card input[type=checkbox]{
     width:20px;height:20px;margin-top:2px;accent-color:var(--accent);flex:none;cursor:pointer;
   }
+  .card .kindpick{display:flex;flex-direction:column;gap:6px;flex:none;margin-top:1px;}
+  .card .kindopt{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--ink-soft);cursor:pointer;user-select:none;white-space:nowrap;}
+  .card .kindopt input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent);flex:none;cursor:pointer;}
+  .card .kindopt.schedule{color:#4C87C9;}
+  .card .kindopt.schedule input[type=checkbox]{accent-color:#4C87C9;}
+  .card .kindopt input:disabled{cursor:default;}
   .card .body{flex:1;min-width:0;}
   .card .time{font-size:12px;color:var(--accent);font-weight:700;font-variant-numeric:tabular-nums;}
   .card .subject{font-size:14.5px;font-weight:600;margin-top:2px;line-height:1.4;word-break:break-word;}
@@ -321,7 +327,8 @@ var firebaseConfig = {
 var ALLOWED_EMAIL = "sasaki0369@gmail.com";
 var CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events";
 var GOOGLE_OAUTH_CLIENT_ID = "790653257684-ahd10dldur9c8vmbv71djsd3efbe1dh5.apps.googleusercontent.com";
-var TITLE_PREFIX = "【会議録】";
+var TITLE_PREFIX = "【会議録】";      // 「会議録」として選択した予定に付与(自動録音アプリのトリガー)
+var SCHEDULE_PREFIX = "【予定】";     // 「予定」として選択した予定に付与(録音トリガーなし、通常の予定としてのみ登録)
 var TOKEN_MAX_AGE_MS = 50 * 60 * 1000; // Googleのアクセストークンは約1時間有効。安全側で50分。
 
 firebase.initializeApp(firebaseConfig);
@@ -811,18 +818,20 @@ function mergeIntoFirebase(parsedEvents){
       body: ev.body,
       category: ev.category,
       updatedAt: importTimestamp,
-      selected: false // CSV取込のたびに選択状態は必ず未チェックへリセットする
+      importKind: null // CSV取込のたびに選択状態(会議録/予定)は必ず未選択へリセットする
     };
     if(existing){
       payload.importedToGoogle = !!existing.importedToGoogle;
       payload.googleEventId = existing.googleEventId || null;
       payload.importedAt = existing.importedAt || null;
+      payload.importedKind = existing.importedKind || null;
       payload.createdAt = existing.createdAt || importTimestamp;
       updateCount++;
     } else {
       payload.importedToGoogle = false;
       payload.googleEventId = null;
       payload.importedAt = null;
+      payload.importedKind = null;
       payload.createdAt = importTimestamp;
       newCount++;
     }
@@ -1022,10 +1031,15 @@ function render(){
     groupMap[key].forEach(function(id){
       var ev = eventsById[id];
       var timeStr = ev.allDay ? "終日" : formatTimeShort(ev.startTime) + "〜" + formatTimeShort(ev.endTime);
-      var checked = ev.selected ? " checked" : "";
+      var isMeeting = ev.importKind === "meeting";
+      var isSchedule = ev.importKind === "schedule";
+      var disabledAttr = ev.importedToGoogle ? " disabled" : "";
       var cardCls = ev.importedToGoogle ? " imported" : "";
-      html += '<label class="card' + cardCls + '">';
-      html += '<input type="checkbox" data-id="' + id + '"' + checked + (ev.importedToGoogle ? " disabled" : "") + '>';
+      html += '<div class="card' + cardCls + '">';
+      html += '<div class="kindpick">';
+      html += '<label class="kindopt meeting"><input type="checkbox" data-id="' + id + '" data-kind="meeting"' + (isMeeting ? " checked" : "") + disabledAttr + '>会議録</label>';
+      html += '<label class="kindopt schedule"><input type="checkbox" data-id="' + id + '" data-kind="schedule"' + (isSchedule ? " checked" : "") + disabledAttr + '>予定</label>';
+      html += '</div>';
       html += '<div class="body">';
       html += '<div class="time">' + escapeHtml(timeStr) + '</div>';
       html += '<div class="subject">' + escapeHtml(ev.subject || "(件名なし)") + '</div>';
@@ -1033,8 +1047,11 @@ function render(){
       if(ev.location){ html += '<span>📍 ' + escapeHtml(ev.location) + '</span>'; }
       if(ev.allDay){ html += '<span class="allday-badge">終日</span>'; }
       if(ev.category){ html += '<span>' + escapeHtml(ev.category) + '</span>'; }
-      if(ev.importedToGoogle){ html += '<button type="button" class="imported-badge" data-unimport="' + id + '" title="タップすると『未取込』に戻せます(Googleカレンダー側の予定は削除されません)">✓ 取込済</button>'; }
-      html += '</div></div></label>';
+      if(ev.importedToGoogle){
+        var importedLabel = ev.importedKind === "schedule" ? "✓ 予定として取込済" : (ev.importedKind === "meeting" ? "✓ 会議録として取込済" : "✓ 取込済");
+        html += '<button type="button" class="imported-badge" data-unimport="' + id + '" title="タップすると『未取込』に戻せます(Googleカレンダー側の予定は削除されません)">' + importedLabel + '</button>';
+      }
+      html += '</div></div></div>';
     });
     html += '</div>';
   });
@@ -1045,9 +1062,12 @@ function render(){
 
 $("listRoot").addEventListener("change", function(e){
   var t = e.target;
-  if(t && t.matches("input[type=checkbox][data-id]")){
+  if(t && t.matches("input[type=checkbox][data-id][data-kind]")){
     var id = t.getAttribute("data-id");
-    db.ref("events/" + id + "/selected").set(t.checked);
+    var kind = t.getAttribute("data-kind");
+    // 「会議録」「予定」は同じ予定に対して排他的な選択(両方同時にはしない)。
+    // チェックを入れた場合はそのkindを、外した場合はnull(未選択)をFirebaseに書き込む。
+    db.ref("events/" + id + "/importKind").set(t.checked ? kind : null);
   }
 });
 $("listRoot").addEventListener("click", function(e){
@@ -1058,7 +1078,9 @@ $("listRoot").addEventListener("click", function(e){
     Object.keys(eventsById).forEach(function(id){
       var ev = eventsById[id];
       if(ev && !ev.importedToGoogle && !ev.allDay && dateKey(ev.startDate) === key){
-        updates["events/" + id + "/selected"] = true;
+        // 「この日を全選択」は、従来どおり「会議録」としての一括選択にする
+        // (個別に「予定」へ切り替えたい場合は、各カードのチェックボックスで変更できる)
+        updates["events/" + id + "/importKind"] = "meeting";
       }
     });
     db.ref().update(updates);
@@ -1084,7 +1106,8 @@ $("listRoot").addEventListener("click", function(e){
     db.ref("events/" + unimportId).update({
       importedToGoogle: false,
       googleEventId: null,
-      importedAt: null
+      importedAt: null,
+      importedKind: null
     });
   }
 });
@@ -1094,7 +1117,7 @@ $("deselectAllVisibleBtn").addEventListener("click", function(){
   var updates = {};
   ids.forEach(function(id){
     var ev = eventsById[id];
-    if(ev && !ev.importedToGoogle) updates["events/" + id + "/selected"] = false;
+    if(ev && !ev.importedToGoogle) updates["events/" + id + "/importKind"] = null;
   });
   db.ref().update(updates);
 });
@@ -1102,7 +1125,7 @@ $("deselectAllVisibleBtn").addEventListener("click", function(){
 function updateFabBar(visibleIds){
   var selIds = getCandidateIds().filter(function(id){
     var ev = eventsById[id];
-    return ev && ev.selected && !ev.importedToGoogle;
+    return ev && ev.importKind && !ev.importedToGoogle;
   });
   $("selCount").textContent = selIds.length;
   $("importBtn").disabled = selIds.length === 0;
@@ -1130,7 +1153,7 @@ $("resumeImportBtn").addEventListener("click", function(){
 $("importBtn").addEventListener("click", function(){
   var selIds = getCandidateIds().filter(function(id){
     var ev = eventsById[id];
-    return ev && ev.selected && !ev.importedToGoogle;
+    return ev && ev.importKind && !ev.importedToGoogle;
   });
   debugLog("importBtn clicked", { selIds: selIds.length, hasValidAccessToken: hasValidAccessToken(), hasAccessToken: !!accessToken, accessTokenAgeMs: accessToken ? (Date.now()-accessTokenAt) : null });
   if(!selIds.length) return;
@@ -1152,7 +1175,8 @@ $("importBtn").addEventListener("click", function(){
 });
 
 function eventToGoogleBody(ev){
-  var body = { summary: TITLE_PREFIX + (ev.subject || "(件名なし)") };
+  var prefix = ev.importKind === "schedule" ? SCHEDULE_PREFIX : TITLE_PREFIX;
+  var body = { summary: prefix + (ev.subject || "(件名なし)") };
   if(ev.location) body.location = ev.location;
   if(ev.body) body.description = String(ev.body).slice(0, 3000);
   if(ev.allDay){
@@ -1221,7 +1245,8 @@ function runImport(ids, token){
         db.ref("events/" + id).update({
           importedToGoogle: true,
           googleEventId: r.data.id || null,
-          importedAt: Date.now()
+          importedAt: Date.now(),
+          importedKind: ev.importKind || null // 「会議録」「予定」どちらとして登録したかを記録(バッジ表示用)
         });
       } else {
         fail++;
